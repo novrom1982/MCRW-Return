@@ -21,3 +21,5 @@
 2. Перенесите `target/MCRW-Return-1.0.0.jar` в папку `plugins/` на Velocity.
 3. В конфиге `plugins/authmevelocity/config.yml` укажите `loginServer: ''`.
 4. Перезапустите прокси.
+
+Разработано специально для проекта **[MC Real World](http://mcrealworld.ru)**.
