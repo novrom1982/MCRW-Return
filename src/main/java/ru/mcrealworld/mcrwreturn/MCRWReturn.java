@@ -160,6 +160,7 @@ public class MCRWReturn {
         if (serverName.equalsIgnoreCase(AUTH_SERVER_NAME)) {
             if (event.getPreviousServer().isPresent()) {
                 handledSessions.add(uuid);
+                updateLastServer(uuid, serverName);
                 return;
             }
             if (handledSessions.add(uuid)) {
@@ -169,6 +170,10 @@ public class MCRWReturn {
         }
 
         handledSessions.add(uuid);
+        updateLastServer(uuid, serverName);
+    }
+
+    private void updateLastServer(UUID uuid, String serverName) {
         String previous = lastServers.getProperty(uuid.toString());
         if (!serverName.equals(previous)) {
             lastServers.setProperty(uuid.toString(), serverName);
@@ -178,7 +183,17 @@ public class MCRWReturn {
 
     @Subscribe
     public void onDisconnect(DisconnectEvent event) {
-        handledSessions.remove(event.getPlayer().getUniqueId());
+        Player player = event.getPlayer();
+        UUID uuid = player.getUniqueId();
+
+        player.getCurrentServer().ifPresent(serverConnection -> {
+            String currentServer = serverConnection.getServerInfo().getName();
+            if (!currentServer.equalsIgnoreCase(AUTH_SERVER_NAME) || isPlayerAuthenticated(player.getUsername())) {
+                updateLastServer(uuid, currentServer);
+            }
+        });
+
+        handledSessions.remove(uuid);
     }
 
     private void startAuthWatcher(Player player) {

@@ -4,7 +4,7 @@
 
     <groupId>ru.mcrealworld</groupId>
     <artifactId>MCRW-Return</artifactId>
-    <version>1.0.1</version>
+    <version>1.0.2</version>
 
     <properties>
         <maven.compiler.source>21</maven.compiler.source>
@@ -30,6 +30,6 @@
     </dependencies>
 
     <build>
-        <finalName>MCRW-Return-1.0.1</finalName>
+        <finalName>MCRW-Return-1.0.2</finalName>
     </build>
 </project>
