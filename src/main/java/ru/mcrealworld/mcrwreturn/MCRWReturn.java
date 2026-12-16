@@ -5,6 +5,8 @@ import com.velocitypowered.api.command.CommandManager;
 import com.velocitypowered.api.command.SimpleCommand;
 import com.velocitypowered.api.event.Subscribe;
 import com.velocitypowered.api.event.connection.DisconnectEvent;
+import com.velocitypowered.api.event.connection.PluginMessageEvent;
+import com.velocitypowered.api.event.player.PlayerClientBrandEvent;
 import com.velocitypowered.api.event.player.ServerConnectedEvent;
 import com.velocitypowered.api.event.proxy.ProxyInitializeEvent;
 import com.velocitypowered.api.plugin.Dependency;
@@ -13,7 +15,10 @@ import com.velocitypowered.api.plugin.PluginContainer;
 import com.velocitypowered.api.plugin.annotation.DataDirectory;
 import com.velocitypowered.api.proxy.Player;
 import com.velocitypowered.api.proxy.ProxyServer;
+import com.velocitypowered.api.proxy.messages.MinecraftChannelIdentifier;
 import com.velocitypowered.api.proxy.server.RegisteredServer;
+import net.kyori.adventure.text.Component;
+import net.kyori.adventure.text.serializer.legacy.LegacyComponentSerializer;
 import org.slf4j.Logger;
 
 import java.io.IOException;
@@ -21,9 +26,11 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
 import java.util.Properties;
@@ -35,8 +42,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 @Plugin(
         id = "mcrw-return",
         name = "MCRW-Return",
-        version = "1.0.1",
-        description = "Возврат игроков MC Real World на последний игровой сервер после авторизации",
+        version = "1.0.2",
+        description = "Возврат игроков MC Real World на последний игровой сервер + защита от модов на уровне прокси",
         authors = {"novrom1982"},
         dependencies = {
                 @Dependency(id = "authmevelocity", optional = true)
@@ -45,6 +52,30 @@ import java.util.concurrent.atomic.AtomicInteger;
 public class MCRWReturn {
 
     private static final String AUTH_SERVER_NAME = "auth";
+    private static final String BYPASS_CLIENT_PERM = "sentryfix.bypass.client";
+
+    private static final Set<String> ALLOWED_BRANDS = Set.of(
+            "vanilla",
+            "optifine"
+    );
+
+    private static final List<String> BLOCKED_BRAND_KEYWORDS = List.of(
+            "fabric", "forge", "neoforge", "quilt", "liteloader", "rift",
+            "labymod", "badlion", "lunar", "feather", "meteor", "wurst",
+            "aristois", "impact", "baritone", "litematica", "cheat",
+            "liquidbounce", "fdp", "xray", "freecam", "worldtools", "iris",
+            "seedcracker", "xenon", "replaymod", "flashback", "autoclicker"
+    );
+
+    private static final List<String> BLOCKED_CHANNEL_PREFIXES = List.of(
+            "fabric:", "fml:", "forge:", "neoforge:", "quilt:",
+            "litematica:", "malilib:", "worldedit:", "wdl:",
+            "xaerominimap:", "xaeroworldmap:", "journeymap:", "voxelmap:",
+            "appleskin:", "labymod:", "badlion:", "lunar:", "inventoryprofiles",
+            "meteor", "wurst", "liquidbounce", "fdp", "xray", "freecam",
+            "worldtools", "iris", "itemscroller", "autototem", "cheatutils",
+            "seedcracker", "xenon", "replaymod", "flashback", "accurateblockplacement"
+    );
 
     private final ProxyServer server;
     private final Logger logger;
@@ -67,13 +98,104 @@ public class MCRWReturn {
         loadData();
         hookAuthMeVelocity();
 
+        server.getChannelRegistrar().register(
+                MinecraftChannelIdentifier.from("minecraft:register"),
+                MinecraftChannelIdentifier.from("minecraft:brand")
+        );
+
         CommandManager commandManager = server.getCommandManager();
         commandManager.register(
                 commandManager.metaBuilder("mcrwreturn").plugin(this).build(),
                 new ReturnCommand()
         );
-        logger.info("MCRW-Return v1.0.1 успешно запущен. Загружено записей: {}", lastServers.size());
+        logger.info("MCRW-Return v1.0.2 запущен (возврат игроков + фильтр клиентов на Velocity). Записей: {}", lastServers.size());
     }
+
+    // ==================== ФИЛЬТР КЛИЕНТОВ И МОДОВ НА VELOCITY ====================
+
+    @Subscribe
+    public void onClientBrand(PlayerClientBrandEvent event) {
+        Player player = event.getPlayer();
+        if (player.hasPermission(BYPASS_CLIENT_PERM)) {
+            return;
+        }
+
+        String rawBrand = event.getBrand();
+        if (rawBrand == null || rawBrand.isBlank()) {
+            kickIllegalClient(player, "сторонние моды", "скрытый бренд клиента (null)");
+            return;
+        }
+
+        String normalized = rawBrand.trim().toLowerCase(Locale.ROOT);
+        for (String keyword : BLOCKED_BRAND_KEYWORDS) {
+            if (normalized.contains(keyword)) {
+                kickIllegalClient(player, formatClientDisplayName(keyword), "бренд: " + rawBrand);
+                return;
+            }
+        }
+
+        if (!ALLOWED_BRANDS.contains(normalized)) {
+            kickIllegalClient(player, rawBrand, "нестандартный клиент: " + rawBrand);
+        }
+    }
+
+    @Subscribe
+    public void onPluginMessage(PluginMessageEvent event) {
+        if (!(event.getSource() instanceof Player player)) {
+            return;
+        }
+        if (player.hasPermission(BYPASS_CLIENT_PERM)) {
+            return;
+        }
+
+        String id = event.getIdentifier().getId().toLowerCase(Locale.ROOT);
+        if (id.equals("minecraft:register") || id.equals("register")) {
+            String payload = new String(event.getData(), StandardCharsets.UTF_8);
+            for (String regChannel : payload.split("\0")) {
+                if (regChannel.isBlank()) continue;
+                String lower = regChannel.trim().toLowerCase(Locale.ROOT);
+                for (String blocked : BLOCKED_CHANNEL_PREFIXES) {
+                    if (lower.startsWith(blocked) || lower.contains(blocked)) {
+                        String clean = blocked.replace(":", "");
+                        kickIllegalClient(player, formatClientDisplayName(clean), "канал мода: " + regChannel.trim());
+                        event.setResult(PluginMessageEvent.ForwardResult.handled());
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    private String formatClientDisplayName(String key) {
+        return switch (key.toLowerCase(Locale.ROOT)) {
+            case "fabric" -> "Fabric";
+            case "forge", "fml" -> "Forge";
+            case "neoforge" -> "NeoForge";
+            case "quilt" -> "Quilt";
+            case "litematica" -> "Litematica";
+            case "meteor" -> "Meteor Client";
+            case "wurst" -> "Wurst";
+            case "liquidbounce" -> "LiquidBounce";
+            case "xray" -> "Xray";
+            case "freecam" -> "Freecam";
+            case "replaymod" -> "ReplayMod";
+            case "flashback" -> "Flashback";
+            default -> key.substring(0, 1).toUpperCase(Locale.ROOT) + key.substring(1);
+        };
+    }
+
+    private void kickIllegalClient(Player player, String displayName, String logReason) {
+        if (!player.isActive()) {
+            return;
+        }
+
+        logger.warn("[ClientGuard] Заблокирован вход {} ({})", player.getUsername(), logReason);
+
+        String rawText = "&5&lNC+\n&cВам запрещено использовать " + displayName + " на этом сервере!";
+        Component kickMsg = LegacyComponentSerializer.legacyAmpersand().deserialize(rawText);
+        player.disconnect(kickMsg);
+    }
+    // ==================== ЛОГИКА ВОЗВРАТА НА ПОСЛЕДНИЙ СЕРВЕР ====================
 
     private void hookAuthMeVelocity() {
         Optional<PluginContainer> pluginOpt = server.getPluginManager().getPlugin("authmevelocity");
@@ -112,6 +234,7 @@ public class MCRWReturn {
             logger.error("Ошибка при подключении к AuthMeVelocity", e);
         }
     }
+
     private Object findAuthStore(Object target, int depth) {
         if (target == null || depth < 0) {
             return null;
